@@ -48,6 +48,12 @@ fn resolves_and_reads_tensors_across_shards() {
     checkpoint.read_tensor("second", &mut out).unwrap();
 
     assert_eq!(out, [3, 4, 5]);
+    let mut direct = [0; 3];
+    checkpoint.read_indexed(&index[1], &mut direct).unwrap();
+    assert_eq!(direct, out);
+    let mut invalid = index[1].clone();
+    invalid.byte_offset = u64::MAX;
+    assert!(checkpoint.read_indexed(&invalid, &mut direct).is_err());
     assert!(checkpoint.tensor("missing").is_none());
     fs::remove_dir_all(dir).unwrap();
 }

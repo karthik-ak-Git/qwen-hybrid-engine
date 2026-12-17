@@ -32,6 +32,7 @@ fn window_cache_cap() -> usize {
 const ALLOC_GRANULARITY: u64 = 65536;
 
 struct Shard {
+    filename: String,
     #[cfg(windows)]
     async_file: Option<File>,
     index: TensorIndex,
@@ -45,6 +46,10 @@ struct Shard {
 /// immutable checkpoint map.
 #[derive(Clone, Debug, Eq, PartialEq)]
 pub struct TensorAccess {
+    pub filename: String,
+    pub layer: Option<usize>,
+    pub expert: Option<usize>,
+    pub format: &'static str,
     pub name: String,
     pub shard_id: usize,
     pub byte_offset: u64,
@@ -177,6 +182,12 @@ impl Checkpoint {
                 .map_err(|e| format!("indexing {}: {e}", path.display()))?;
             let shard_id = shards.len();
             for (name, tensor) in index.iter() {
+                index
+                    .data_start
+                    .checked_add(tensor.offset)
+                    .and_then(|s| s.checked_add(tensor.nbytes))
+                    .filter(|&end| end <= index.data_start + index.data_len)
+                    .ok_or_else(|| format!("invalid shard extent for {name}"))?;
                 if tensors
                     .insert(name.to_string(), (shard_id, tensor.clone()))
                     .is_some()
@@ -185,6 +196,11 @@ impl Checkpoint {
                 }
             }
             shards.push(Shard {
+                filename: path
+                    .file_name()
+                    .ok_or("missing shard filename")?
+                    .to_string_lossy()
+                    .into_owned(),
                 #[cfg(windows)]
                 async_file: if std::env::var_os("QWEN_OVERLAPPED").is_some() {
                     use std::os::windows::fs::OpenOptionsExt;
@@ -220,18 +236,46 @@ impl Checkpoint {
         let mut entries: Vec<_> = self
             .tensors
             .iter()
-            .map(|(name, (shard_id, tensor))| TensorAccess {
-                name: name.clone(),
-                shard_id: *shard_id,
-                byte_offset: self.shards[*shard_id].index.data_start + tensor.offset,
-                byte_length: tensor.nbytes,
-                shape: tensor.shape.clone(),
-                dtype: tensor.dtype,
-                alignment_bytes: 64,
+            .map(|(name, (shard_id, tensor))| {
+                let id = |marker: &str| name.split_once(marker)?.1.split('.').next()?.parse().ok();
+                let expert = id(".experts.");
+                let byte_offset = self.shards[*shard_id].index.data_start + tensor.offset;
+                TensorAccess {
+                    filename: self.shards[*shard_id].filename.clone(),
+                    layer: id("layers."),
+                    expert,
+                    format: match (expert, name.rsplit('.').next()) {
+                        (Some(_), Some("merged_weight")) => "colibri-int4",
+                        (Some(_), Some("qs")) => "colibri-scales",
+                        _ => "native",
+                    },
+                    name: name.clone(),
+                    shard_id: *shard_id,
+                    byte_offset,
+                    byte_length: tensor.nbytes,
+                    shape: tensor.shape.clone(),
+                    dtype: tensor.dtype,
+                    alignment_bytes: 1 << byte_offset.trailing_zeros().min(6),
+                }
             })
             .collect();
         entries.sort_by(|a, b| a.name.cmp(&b.name));
         entries
+    }
+
+    pub fn read_indexed(&self, entry: &TensorAccess, out: &mut [u8]) -> Result<(), String> {
+        let (id, start, len) = self.tensor_location(&entry.name)?;
+        let shard = &self.shards[id];
+        if (id, start, len) != (entry.shard_id, entry.byte_offset, entry.byte_length)
+            || entry.filename != shard.filename
+            || len != out.len() as u64
+        {
+            return Err("inconsistent tensor extent".into());
+        }
+        let mut file = shard.file.lock().map_err(|_| "shard lock poisoned")?;
+        file.seek(SeekFrom::Start(start))
+            .and_then(|_| file.read_exact(out))
+            .map_err(|e| e.to_string())
     }
 
     pub(crate) fn overlapped(&self) -> bool {
@@ -466,7 +510,9 @@ impl Checkpoint {
         if end > nbytes {
             return Err(format!("requested range exceeds tensor {name}"));
         }
-        let absolute = abs_start_rel + byte_offset;
+        let absolute = abs_start_rel
+            .checked_add(byte_offset)
+            .ok_or("range offset overflow")?;
         let start = Instant::now();
         #[cfg(windows)]
         if self
