@@ -3,6 +3,7 @@
 ## Unreleased — V3 research
 
 - Reserved `develop/v3` for a separate execution architecture.
+- Added a deterministic shard-aware tensor access index for direct V3 lookup.
 - No V3 implementation or release claim has been made.
 
 ## V2 baseline — recoverable snapshot

@@ -8,7 +8,7 @@
 
 ## V3 gates
 
-- [ ] Build an indexed checkpoint tensor-access layer.
+- [x] Build the first indexed checkpoint tensor-access layer.
 - [ ] Measure V2 scheduling and identify the dominant bottleneck.
 - [ ] Implement layer-major prefill behind a feature/mode switch.
 - [ ] Add a bounded unified memory planner and double buffering.

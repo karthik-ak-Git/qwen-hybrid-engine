@@ -37,6 +37,13 @@ fn resolves_and_reads_tensors_across_shards() {
     write_shard(&dir.join("model-00002.safetensors"), "second", &[3, 4, 5]);
 
     let checkpoint = Checkpoint::open(&dir).unwrap();
+    let index = checkpoint.weight_index();
+    assert_eq!(index.len(), 2);
+    assert_eq!(index[0].name, "first");
+    assert_eq!(index[0].shard_id, 0);
+    assert_eq!(index[0].byte_length, 2);
+    assert_eq!(index[1].name, "second");
+    assert_eq!(index[1].shard_id, 1);
     let mut out = [0; 3];
     checkpoint.read_tensor("second", &mut out).unwrap();
 
