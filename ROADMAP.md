@@ -10,9 +10,10 @@
 
 - [x] Build the first indexed checkpoint tensor-access layer.
 - [ ] Measure V2 scheduling and identify the dominant bottleneck.
-- [ ] Implement layer-major prefill behind a feature/mode switch.
+- [x] Implement layer-major prefill behind a feature/mode switch.
 - [ ] Add a bounded unified memory planner and double buffering.
-- [ ] Add resumable layer checkpoints.
+- [x] Add opt-in cold-prefill layer checkpoints.
+- [ ] Verify interrupted full-model prefill against uninterrupted logits.
 - [ ] Validate KV rows, routing, logits, and greedy output against V2.
 - [ ] Compare paired 128–4,096-token benchmarks.
 - [ ] Only then evaluate 8,192–30,000-token contexts.

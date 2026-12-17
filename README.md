@@ -11,9 +11,10 @@ loading, F16 and INT4 kernels, Qwen3 tokenization and ChatML rendering,
 transformer/MoE inference, optional GPU expert execution, streaming generation,
 an OpenAI-compatible router, profiling, and persistent prefix/KV restoration.
 
-V3 is intentionally not released. The `develop/v3` branch is reserved for
-independently verified layer-major scheduling, indexed weight access, unified
-memory planning, resumable prefill, and larger correctness tests.
+Experimental V3 is opt-in: set `QWEN_PREFILL_BACKEND=v3` for CLI or `serve`.
+Use `--gpu-experts --gpu-cache-policy lru --gpu-cache-slots 256`.
+See [scheduling and restart](docs/architecture/scheduling.md) before running.
+Unset the selector for the original schedule. The V2 release snapshot is `v2.0.0`.
 
 Measured results are kept separate from projections. The supplied 4,096-token
 cold run was measured on an RTX 3050 Laptop GPU with a 2,000,000,000-byte

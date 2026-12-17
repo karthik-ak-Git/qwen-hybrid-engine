@@ -4,7 +4,8 @@
 
 - Reserved `develop/v3` for a separate execution architecture.
 - Added a deterministic shard-aware tensor access index for direct V3 lookup.
-- No V3 implementation or release claim has been made.
+- Added optional suffix-wide layer-major prefill, ordered tiled attention,
+  layer boundary restart, and paired cold runs. V3 remains experimental.
 
 ## V2 baseline — recoverable snapshot
 

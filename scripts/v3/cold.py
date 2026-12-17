@@ -8,6 +8,7 @@ for n in map(int, sys.argv[2:] or [128, 256]):
         for backend in ("v2", "v3"):
             with tempfile.TemporaryDirectory() as kv:
                 env = dict(os.environ, QWEN_PREFILL_BACKEND=backend,
+                           QWEN_V3_EXPERT_ROWS="64",
                            QWEN_PREFILL_ROWS="64", QWEN_KV_DIR=kv,
                            QWEN_PREFIX_CACHE_DIR=str(Path(kv)/"prefix"),
                            QWEN_TILED_ATTENTION="ordered")
