@@ -675,7 +675,9 @@ fn compact_messages(
     if tokens <= budget {
         return Ok((prompt, tokens, false));
     }
-    if std::env::var("QWEN_COMPACT_PROMPT").ok().as_deref() != Some("1") {
+    if std::env::var("QWEN_PREFILL_BACKEND").as_deref() == Ok("v3")
+        || std::env::var("QWEN_COMPACT_PROMPT").ok().as_deref() != Some("1")
+    {
         return Err(format!(
             "prompt has {tokens} tokens, above the {budget}-token limit; no context was truncated"
         ));
@@ -905,12 +907,14 @@ fn handle_connection(
                 prompt_budget()
             );
         }
-        if prompt_tokens > prompt_budget() {
+        if prompt_tokens > prompt_budget()
+            || max_tokens > runtime.max_positions().saturating_sub(prompt_tokens)
+        {
             return send_json_response(
                 stream,
                 400,
                 &json!({"error":{
-                    "type":"invalid_request_error", "message":"Prompt exceeds token budget"
+                    "type":"invalid_request_error", "code":"context_length_exceeded", "message":"Prompt and requested output exceed context budget"
                 }}),
             );
         }
@@ -931,6 +935,7 @@ fn handle_connection(
             let usage = json!({
                 "prompt_tokens": if prompt_tokens > 0 { prompt_tokens } else { runtime.prompt_token_count() },
                 "completion_tokens": completion_tokens,
+                "prompt_tokens_details":{"cached_tokens":generation.cached_prompt_tokens},
                 "total_tokens": if prompt_tokens > 0 { prompt_tokens } else { runtime.prompt_token_count() } + completion_tokens,
             });
             let finish_reason = if completion_tokens >= max_tokens {
