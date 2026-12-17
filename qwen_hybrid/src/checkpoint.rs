@@ -38,6 +38,22 @@ struct Shard {
     file: Mutex<File>,
 }
 
+/// Static direct-access metadata for one tensor in a checkpoint shard.
+///
+/// The index is intentionally independent of residency. A future V3 planner
+/// can update residency and active-buffer ownership without changing the
+/// immutable checkpoint map.
+#[derive(Clone, Debug, Eq, PartialEq)]
+pub struct TensorAccess {
+    pub name: String,
+    pub shard_id: usize,
+    pub byte_offset: u64,
+    pub byte_length: u64,
+    pub shape: Vec<u64>,
+    pub dtype: crate::safetensors::DType,
+    pub alignment_bytes: u64,
+}
+
 /// One mapped window of one shard file (Windows).
 #[cfg(windows)]
 struct WindowMapping {
@@ -197,6 +213,25 @@ impl Checkpoint {
 
     pub fn tensor(&self, name: &str) -> Option<&TensorInfo> {
         self.tensors.get(name).map(|(_, tensor)| tensor)
+    }
+
+    /// Return a deterministic, shard-aware tensor index for V3 planning.
+    pub fn weight_index(&self) -> Vec<TensorAccess> {
+        let mut entries: Vec<_> = self
+            .tensors
+            .iter()
+            .map(|(name, (shard_id, tensor))| TensorAccess {
+                name: name.clone(),
+                shard_id: *shard_id,
+                byte_offset: self.shards[*shard_id].index.data_start + tensor.offset,
+                byte_length: tensor.nbytes,
+                shape: tensor.shape.clone(),
+                dtype: tensor.dtype,
+                alignment_bytes: 64,
+            })
+            .collect();
+        entries.sort_by(|a, b| a.name.cmp(&b.name));
+        entries
     }
 
     pub(crate) fn overlapped(&self) -> bool {

@@ -10,3 +10,7 @@ Therefore V3 must not claim that simply changing block order is a new
 optimization. The remaining research work is to retain layer weights and
 expert staging across microbatches, index tensor ranges directly, and measure
 SSD faults, CPU staging, GPU transfer, and expert execution separately.
+
+The first V3 increment adds `Checkpoint::weight_index()`, exposing deterministic
+tensor name, shard, absolute byte offset, length, shape, dtype, and alignment.
+It does not yet schedule transfers or change routing.
