@@ -1,0 +1,17 @@
+[package]
+name = "qwen-hybrid"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+ash = "0.38"
+rayon = "1.12"
+fancy-regex = "0.20"
+serde_json = { version = "1", features = ["preserve_order"] }
+unicode-normalization = "0.1"
+
+[target.'cfg(windows)'.dependencies]
+windows-sys = { version = "0.61", features = ["Win32_Foundation","Win32_Storage_FileSystem","Win32_System_IO","Win32_Security","Win32_System_Threading"] }
+
+[build-dependencies]
+naga = { version = "24", features = ["wgsl-in", "spv-out"] }
