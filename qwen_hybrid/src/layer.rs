@@ -727,7 +727,13 @@ fn forward_layer_batch_impl(
     for value in &v_projections {
         combined_values.extend_from_slice(value);
     }
-    let mode = std::env::var("QWEN_TILED_ATTENTION").unwrap_or_default();
+    let mode = std::env::var("QWEN_TILED_ATTENTION").unwrap_or_else(|_| {
+        if std::env::var("QWEN_PREFILL_BACKEND").as_deref() == Ok("v3") {
+            "ordered".into()
+        } else {
+            String::new()
+        }
+    });
     let contexts = if cache.pages.rows > 0 && matches!(mode.as_str(), "ordered" | "online") {
         cache.pages.batch_context(
             &queries,

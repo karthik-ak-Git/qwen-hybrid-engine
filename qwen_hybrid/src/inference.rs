@@ -316,11 +316,28 @@ impl CpuRuntime {
         }
         if self.gpu_executor.is_none() {
             let start = std::time::Instant::now();
+            let mut capacity = self.config.top_k as usize;
+            if std::env::var("QWEN_PREFILL_BACKEND").as_deref() == Ok("v3") {
+                if self.gpu_cache_slots < self.config.experts as usize
+                    || self.gpu_cache_policy != crate::gpu::CachePolicy::Lru
+                {
+                    return Err("V3 needs LRU slots for at least one complete expert bank".into());
+                }
+                if let Ok(value) = std::env::var("QWEN_V3_EXPERT_ROWS") {
+                    let rows = value
+                        .parse::<usize>()
+                        .map_err(|_| "invalid expert row capacity")?;
+                    if !(capacity..=64).contains(&rows) {
+                        return Err("invalid expert row capacity".into());
+                    }
+                    capacity = rows;
+                }
+            }
             let executor = GpuExpertExecutor::new(GpuExpertConfig {
                 hidden: self.config.hidden as usize,
                 expert_width: self.config.expert_width as usize,
                 group_size: self.config.expert_group_size as usize,
-                max_experts: self.config.top_k as usize,
+                max_experts: capacity,
                 cache_slots: self.gpu_cache_slots,
                 cache_policy: self.gpu_cache_policy,
                 copy_order: self.gpu_copy_order,
@@ -636,15 +653,24 @@ impl CpuRuntime {
             .and_then(|v| v.parse::<usize>().ok())
             .unwrap_or(128)
             .clamp(1, 128);
+        let v3 = std::env::var("QWEN_PREFILL_BACKEND").as_deref() == Ok("v3");
+        if v3 && (self.dense_quant.is_some() || block == 1) {
+            return Err("V3 requires batched FP16 dense execution".into());
+        }
         let mut idx = start;
         while idx < prompt_ids.len() {
             let remaining = prompt_ids.len() - idx;
             if remaining > 1 && block > 1 && self.dense_quant.is_none() {
-                let end = idx + remaining.min(block);
+                let end = if v3 {
+                    prompt_ids.len()
+                } else {
+                    idx + remaining.min(block)
+                };
                 let chunk = &prompt_ids[idx..end];
                 let start_time = std::time::Instant::now();
                 let before = crate::profile::timeline();
-                let mut result = self.forward_block_inner(chunk, Some(end == prompt_ids.len()))?;
+                let mut result =
+                    self.forward_block_inner(chunk, Some(end == prompt_ids.len()), block)?;
                 crate::profile::trace(before, idx, chunk.len(), start_time.elapsed());
                 self.token_durations.extend(std::iter::repeat_n(
                     start_time.elapsed() / chunk.len() as u32,
@@ -885,7 +911,7 @@ impl CpuRuntime {
     pub fn forward_block(&mut self, tokens: &[u32]) -> Result<Vec<Vec<f32>>, String> {
         let before = crate::profile::timeline();
         let start = std::time::Instant::now();
-        let result = self.forward_block_inner(tokens, None);
+        let result = self.forward_block_inner(tokens, None, tokens.len().max(1));
         crate::profile::trace(
             before,
             self.history_tokens.len().saturating_sub(tokens.len()),
@@ -906,6 +932,7 @@ impl CpuRuntime {
         &mut self,
         tokens: &[u32],
         prompt: Option<bool>,
+        rows: usize,
     ) -> Result<Vec<Vec<f32>>, String> {
         let position = self.next_position();
         if tokens.is_empty()
@@ -927,7 +954,34 @@ impl CpuRuntime {
             std::collections::HashSet::new();
         let mut block_slots: u64 = 0;
         let result = (|| {
-            for layer in 0..self.config.layers as usize {
+            let boundary = std::env::var_os("QWEN_V3_BOUNDARY")
+                .filter(|_| {
+                    position == 0
+                        && prompt == Some(true)
+                        && std::env::var("QWEN_PREFILL_BACKEND").as_deref() == Ok("v3")
+                })
+                .map(|path| crate::resume::Boundary {
+                    path: path.into(),
+                    key: self.persistent_cache.resume_key(
+                        tokens,
+                        &format!(
+                            "{rows}:{:?}:{:?}:{}",
+                            self.expert_backend,
+                            std::env::var("QWEN_TILED_ATTENTION"),
+                            self.dense_gpu.is_some()
+                        ),
+                    ),
+                    width: (self.config.kv_heads * self.config.head_dim) as usize,
+                });
+            let mut first_layer = 0;
+            if let Some(b) = &boundary {
+                if b.path.try_exists().map_err(|e| e.to_string())? {
+                    first_layer = b
+                        .load(tokens, &mut hidden_states, &mut self.caches)
+                        .map_err(|e| e.to_string())?;
+                }
+            }
+            for layer in first_layer..self.config.layers as usize {
                 if self.disconnected.load(std::sync::atomic::Ordering::Relaxed) {
                     return Err("client disconnected".into());
                 }
@@ -937,52 +991,97 @@ impl CpuRuntime {
                         self.cpu_expert_ewma_ms,
                         self.gpu_expert_ewma_ms,
                     );
-                let outputs = if use_gpu_batch {
-                    let gpu = self.gpu_executor.as_mut().ok_or_else(|| {
-                        "GPU expert backend was requested but not created".to_string()
-                    })?;
-                    forward_layer_batch_gpu(
-                        &self.checkpoint,
-                        &self.config,
-                        layer,
-                        position,
-                        &hidden_states,
-                        &mut self.caches[layer],
-                        gpu,
-                        self.dense_gpu.as_mut(),
-                    )?
-                } else {
-                    forward_layer_batch(
-                        &self.checkpoint,
-                        &self.config,
-                        layer,
-                        position,
-                        &hidden_states,
-                        &mut self.caches[layer],
-                    )?
-                };
-                let batch_expert_ms = outputs
-                    .first()
-                    .map(|o| o.expert_ms * tokens.len() as f64)
-                    .unwrap_or(0.0);
-                if outputs.first().is_some_and(|o| o.expert_gpu) {
-                    update_ewma(
-                        &mut self.gpu_expert_ewma_ms,
-                        batch_expert_ms / tokens.len().max(1) as f64,
-                    );
-                    self.expert_gpu_total_ms += batch_expert_ms;
-                    self.expert_gpu_layers += tokens.len() as u64;
-                } else {
-                    self.expert_cpu_total_ms += batch_expert_ms;
-                    self.expert_cpu_layers += tokens.len() as u64;
-                }
-                for output in &outputs {
-                    block_slots += output.routes.len() as u64;
-                    for route in &output.routes {
-                        block_unique.insert((layer as u16, route.0 as u16));
+                for (i, plane) in hidden_states.chunks_mut(rows).enumerate() {
+                    if self.disconnected.load(std::sync::atomic::Ordering::Relaxed) {
+                        return Err("client disconnected".into());
+                    }
+                    let position = position + i * rows;
+                    let outputs = if use_gpu_batch {
+                        let gpu = self.gpu_executor.as_mut().ok_or_else(|| {
+                            "GPU expert backend was requested but not created".to_string()
+                        })?;
+                        forward_layer_batch_gpu(
+                            &self.checkpoint,
+                            &self.config,
+                            layer,
+                            position,
+                            plane,
+                            &mut self.caches[layer],
+                            gpu,
+                            self.dense_gpu.as_mut(),
+                        )?
+                    } else {
+                        forward_layer_batch(
+                            &self.checkpoint,
+                            &self.config,
+                            layer,
+                            position,
+                            plane,
+                            &mut self.caches[layer],
+                        )?
+                    };
+                    let batch_expert_ms = outputs
+                        .first()
+                        .map(|o| o.expert_ms * plane.len() as f64)
+                        .unwrap_or(0.0);
+                    if outputs.first().is_some_and(|o| o.expert_gpu) {
+                        update_ewma(
+                            &mut self.gpu_expert_ewma_ms,
+                            batch_expert_ms / plane.len() as f64,
+                        );
+                        self.expert_gpu_total_ms += batch_expert_ms;
+                        self.expert_gpu_layers += plane.len() as u64;
+                    } else {
+                        self.expert_cpu_total_ms += batch_expert_ms;
+                        self.expert_cpu_layers += plane.len() as u64;
+                    }
+                    for output in &outputs {
+                        block_slots += output.routes.len() as u64;
+                        for route in &output.routes {
+                            block_unique.insert((layer as u16, route.0 as u16));
+                        }
+                    }
+                    if outputs.len() != plane.len() {
+                        return Err("layer output row count mismatch".into());
+                    }
+                    if std::env::var_os("QWEN_VERIFY_LAYERS").is_some() {
+                        use std::hash::{Hash, Hasher};
+                        let mut h = std::collections::hash_map::DefaultHasher::new();
+                        for output in &outputs {
+                            for &(id, p) in &output.routes {
+                                (id, p.to_bits()).hash(&mut h);
+                            }
+                            for x in &output.hidden {
+                                x.to_bits().hash(&mut h);
+                            }
+                        }
+                        let width = (self.config.kv_heads * self.config.head_dim) as usize;
+                        let (k, v) = self.caches[layer].snapshot(width)?;
+                        for x in k[position * width..].iter().chain(&v[position * width..]) {
+                            x.to_bits().hash(&mut h);
+                        }
+                        eprintln!(
+                            "verify_layer {layer} {position} {} {:016x}",
+                            plane.len(),
+                            h.finish()
+                        );
+                    }
+                    for (row, output) in plane.iter_mut().zip(outputs) {
+                        *row = output.hidden;
                     }
                 }
-                hidden_states = outputs.into_iter().map(|o| o.hidden).collect();
+                if let Some(b) = &boundary {
+                    if first_layer == 0
+                        && std::env::var("QWEN_V3_PAUSE_AFTER")
+                            .ok()
+                            .and_then(|s| s.parse::<usize>().ok())
+                            == Some(layer + 1)
+                    {
+                        b.save(tokens, &hidden_states, &self.caches[..=layer])
+                            .map_err(|e| e.to_string())?;
+                        return Err(format!("paused after layer {}", layer + 1));
+                    }
+                }
                 if prompt.is_some() {
                     let mut progress = self.progress.lock().unwrap();
                     progress.current_layer = layer + 1;
@@ -1030,6 +1129,14 @@ impl CpuRuntime {
                 })
                 .and_then(|r| r)?;
             crate::profile::add_duration(crate::profile::Category::LmHead, lm_start.elapsed());
+            if std::env::var_os("QWEN_VERIFY_LAYERS").is_some() {
+                use std::hash::{Hash, Hasher};
+                let mut h = std::collections::hash_map::DefaultHasher::new();
+                for x in logits.iter().flatten() {
+                    x.to_bits().hash(&mut h);
+                }
+                eprintln!("verify_logits {:016x}", h.finish());
+            }
             Ok(logits)
         })();
         self.last_block_unique_experts = block_unique.len() as u64;

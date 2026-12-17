@@ -22,5 +22,6 @@ mod pages;
 mod persistent_cache;
 pub mod profile;
 pub mod quantize;
+mod resume;
 pub mod safetensors;
 pub mod tokenizer;

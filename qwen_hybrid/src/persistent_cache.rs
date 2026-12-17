@@ -75,6 +75,9 @@ fn hash_identity(root: &Path, config: &crate::model::ModelConfig) -> u64 {
 }
 
 impl PrefixCache {
+    pub(crate) fn resume_key(&self, tokens: &[u32], config: &str) -> u64 {
+        hash_tokens(hash_bytes(self.identity, config.as_bytes()), tokens)
+    }
     pub(crate) fn open(root: &Path, config: &crate::model::ModelConfig) -> Result<Self, String> {
         let dir = std::env::var_os("QWEN_PREFIX_CACHE_DIR")
             .map(PathBuf::from)
