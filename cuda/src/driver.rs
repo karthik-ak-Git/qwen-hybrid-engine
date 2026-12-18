@@ -10,17 +10,21 @@ extern "system" {
     fn GetProcAddress(m: *mut Raw, name: *const c_char) -> *mut Raw;
     fn FreeLibrary(m: *mut Raw) -> c_int;
 }
-type CUresult = c_int;
-type CUdevice = c_int;
-type CUcontext = *mut Raw;
-type CUdeviceptr = c_ulonglong;
-type CUstream = *mut Raw;
-type CUevent = *mut Raw;
-type CUmodule = *mut Raw;
-type CUfunction = *mut Raw;
+pub type CUresult = c_int;
+pub type CUdevice = c_int;
+pub type CUcontext = *mut Raw;
+pub type CUdeviceptr = c_ulonglong;
+pub type CUstream = *mut Raw;
+pub type CUevent = *mut Raw;
+pub type CUmodule = *mut Raw;
+pub type CUfunction = *mut Raw;
 
 pub struct Driver {
     lib: *mut Raw,
+    pub driver_version: c_int,
+    pub cuGetProcAddress:
+        unsafe extern "C" fn(*const c_char, *mut *mut Raw, c_uint, c_ulonglong) -> CUresult,
+    pub cuDriverGetVersion: unsafe extern "C" fn(*mut c_int) -> CUresult,
     pub cuInit: unsafe extern "C" fn(c_uint) -> CUresult,
     pub cuDeviceGet: unsafe extern "C" fn(*mut CUdevice, c_int) -> CUresult,
     pub cuDeviceGetCount: unsafe extern "C" fn(*mut c_int) -> CUresult,
@@ -117,9 +121,12 @@ impl Driver {
         if lib.is_null() {
             return Err("nvcuda.dll not loaded (driver missing?)".into());
         }
-        Ok(unsafe {
+        let mut drv = unsafe {
             Driver {
                 lib,
+                driver_version: 0,
+                cuGetProcAddress: sym!(lib, "cuGetProcAddress"),
+                cuDriverGetVersion: sym!(lib, "cuDriverGetVersion"),
                 cuInit: sym!(lib, "cuInit"),
                 cuDeviceGet: sym!(lib, "cuDeviceGet"),
                 cuDeviceGetCount: sym!(lib, "cuDeviceGetCount"),
@@ -161,7 +168,57 @@ impl Driver {
                 cuDeviceGetName: sym!(lib, "cuDeviceGetName"),
                 cuCtxGetDevice: sym!(lib, "cuCtxGetDevice"),
             }
-        })
+        };
+        // Version-aware resolution (proper fix for error 201): plain exports
+        // cuMemAlloc/cuMemcpy* resolve to stubs on this driver build; ask the
+        // driver itself via cuGetProcAddress for the CUDA 12.0 ABI entry
+        // points. Fall back to the explicit _v2 exports only if that fails.
+        let mut ver = 0;
+        let _ = unsafe { (drv.cuDriverGetVersion)(&mut ver) };
+        drv.driver_version = ver;
+        for (name, slot) in [
+            ("cuMemAlloc", &mut drv.cuMemAlloc as *mut _ as *mut *mut Raw),
+            (
+                "cuMemcpyHtoD",
+                &mut drv.cuMemcpyHtoD as *mut _ as *mut *mut Raw,
+            ),
+            (
+                "cuMemcpyDtoH",
+                &mut drv.cuMemcpyDtoH as *mut _ as *mut *mut Raw,
+            ),
+            (
+                "cuMemcpyHtoDAsync",
+                &mut drv.cuMemcpyHtoDAsync as *mut _ as *mut *mut Raw,
+            ),
+            (
+                "cuMemcpyDtoHAsync",
+                &mut drv.cuMemcpyDtoHAsync as *mut _ as *mut *mut Raw,
+            ),
+        ] {
+            let c = CString::new(name).unwrap();
+            let mut pf: *mut Raw = std::ptr::null_mut();
+            let r = unsafe { (drv.cuGetProcAddress)(c.as_ptr(), &mut pf, 12000, 0) };
+            if r == SUCCESS && !pf.is_null() {
+                unsafe { std::ptr::write(slot, pf) };
+            }
+        }
+        Ok(drv)
+    }
+    pub fn error_name(r: CUresult) -> &'static str {
+        match r {
+            0 => "CUDA_SUCCESS",
+            1 => "CUDA_ERROR_INVALID_VALUE",
+            2 => "CUDA_ERROR_OUT_OF_MEMORY",
+            3 => "CUDA_ERROR_NOT_INITIALIZED",
+            4 => "CUDA_ERROR_DEINITIALIZED",
+            35 => "CUDA_ERROR_INVALID_CONTEXT",
+            200 => "CUDA_ERROR_INVALID_CONTEXT",
+            201 => "CUDA_ERROR_INVALID_CONTEXT",
+            218 => "CUDA_ERROR_INVALID_PTX",
+            700 => "CUDA_ERROR_ILLEGAL_ADDRESS",
+            719 => "CUDA_ERROR_LAUNCH_FAILED",
+            _ => "CUDA_ERROR_UNKNOWN",
+        }
     }
     pub fn check(&self, r: CUresult, what: &str) -> Result<(), String> {
         if r == SUCCESS {
@@ -327,8 +384,39 @@ impl Module {
         ctx.ensure_current();
         let mut m: CUmodule = std::ptr::null_mut();
         let cptx = CString::new(ptx).map_err(|_| "PTX contains NUL".to_string())?;
-        let r = unsafe { (drv.cuModuleLoadData)(&mut m, cptx.as_ptr() as *const Raw) };
-        drv.check(r, "cuModuleLoadData")?;
+        // JIT log options verified empirically: 3=log size, 4=log buffer,
+        // 6=error-log size, 5=error-log buffer.
+        let mut log = vec![0u8; 8192];
+        let mut elog = vec![0u8; 8192];
+        let mut sz1 = log.len();
+        let mut sz2 = elog.len();
+        let mut opts: [c_int; 4] = [3, 4, 6, 5];
+        let mut vals: [*mut Raw; 4] = [
+            &mut sz1 as *mut usize as *mut Raw,
+            log.as_mut_ptr() as *mut Raw,
+            &mut sz2 as *mut usize as *mut Raw,
+            elog.as_mut_ptr() as *mut Raw,
+        ];
+        let r = unsafe {
+            (drv.cuModuleLoadDataEx)(
+                &mut m,
+                cptx.as_ptr() as *const Raw,
+                4,
+                opts.as_mut_ptr() as *mut Raw,
+                vals.as_mut_ptr(),
+            )
+        };
+        if r != SUCCESS {
+            let msg = String::from_utf8_lossy(&elog).trim().to_string();
+            if !msg.is_empty() {
+                return Err(format!(
+                    "cuModuleLoadDataEx {}: {}",
+                    Driver::error_name(r),
+                    msg
+                ));
+            }
+        }
+        drv.check(r, "cuModuleLoadDataEx")?;
         Ok(Module {
             m,
             drv: drv.clone(),

@@ -1,5 +1,4 @@
-mod driver;
-use driver::*;
+use cuda_hybrid::driver::*;
 use std::time::Instant;
 
 const PTX: &str = r#"
@@ -30,7 +29,11 @@ DONE: ret;
 }
 "#;
 
-fn event_time(drv: &std::sync::Arc<driver::Driver>, ctx: &Context, f: impl FnOnce()) -> (f32, f64) {
+fn event_time(
+    drv: &std::sync::Arc<cuda_hybrid::driver::Driver>,
+    ctx: &Context,
+    f: impl FnOnce(),
+) -> (f32, f64) {
     let a = Event::new(&ctx.drv, ctx).unwrap();
     let b = Event::new(&ctx.drv, ctx).unwrap();
     unsafe { (drv.cuEventRecord)(a.e, ctx.stream) };
