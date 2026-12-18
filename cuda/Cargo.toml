@@ -1,0 +1,10 @@
+[workspace]
+
+[package]
+name = "cuda-hybrid"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "cuda-probe"
+path = "src/main.rs"
