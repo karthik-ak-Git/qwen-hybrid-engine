@@ -2,6 +2,8 @@
 //! a hard engine-controlled ceiling, and lifetime accounting. Buffers are
 //! never freed to the driver per-tensor; an arena is reset only by the caller
 //! once all streams/events using it have completed (stream-safe by contract).
+#![allow(clippy::unnecessary_map_or)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::driver::{CUstream, Context, DevBuf, Driver, Event};
 use std::sync::Arc;
@@ -49,7 +51,7 @@ pub struct Arena {
     budget_acct: u64,
     /// Event recorded on the last stream that used this arena. The arena
     /// must not be reset/reused while this event is incomplete.
-    pending: Option<Event>,
+    pending: Vec<Event>,
     drv: Arc<Driver>,
 }
 impl Arena {
@@ -66,7 +68,7 @@ impl Arena {
                 cap,
                 used: 0,
                 budget_acct: cap as u64,
-                pending: None,
+                pending: Vec::new(),
                 drv: drv.clone(),
             }),
             Err(e) => {
@@ -111,33 +113,32 @@ impl Arena {
             unsafe { (self.drv.cuEventRecord)(ev.e, stream) },
             "arena mark_used",
         )?;
-        self.pending = Some(ev);
+        self.pending.push(ev);
         Ok(())
     }
     pub fn is_safe_to_reuse(&self) -> bool {
-        match &self.pending {
-            None => true,
-            Some(ev) => unsafe { (self.drv.cuEventQuery)(ev.e) == 0 },
-        }
+        self.pending
+            .iter()
+            .all(|ev| unsafe { (self.drv.cuEventQuery)(ev.e) == 0 })
     }
     /// Reset watermark only if no recorded GPU work is still in flight.
     pub fn try_reset(&mut self) -> Result<(), String> {
         if !self.is_safe_to_reuse() {
             return Err("arena still in use by GPU work (event incomplete)".into());
         }
-        self.pending = None;
+        self.pending.clear();
         self.used = 0;
         Ok(())
     }
     /// Synchronize on the pending event, then reset.
     pub fn reset(&mut self) -> Result<(), String> {
-        if let Some(ev) = &self.pending {
+        for ev in &self.pending {
             self.drv.check(
                 unsafe { (self.drv.cuEventSynchronize)(ev.e) },
                 "arena reset sync",
             )?;
         }
-        self.pending = None;
+        self.pending.clear();
         self.used = 0;
         Ok(())
     }

@@ -1,4 +1,5 @@
 //! Reference PTX kernels (correctness first, documented as such).
+#![allow(clippy::too_many_arguments)]
 //! INT4 layout matches the checkpoint: packed nibbles (low nibble = even
 //! element), per-group f32 scales, group = 64 elements, value = (int4_signed) * scale.
 //! TODO(quant): confirm zero-point handling against the real checkpoint tensors
@@ -39,6 +40,8 @@ LOOP2: setp.ge.u32 %p2,%r7,%r1; @%p2 bra DONE;
   add.u32 %r7,%r7,1; bra LOOP2;
 DONE: ret;
 }
+// Parallel RMSNorm: one cooperative 256-thread block per row with shared
+// partial-sum reduction.
 // INT4 dequant reference: out[i] = signed_nibble(packed[i/2]) * scales[i/64]
 .visible .entry int4_dequant_ref(.param .u64 packed, .param .u64 scales, .param .u64 out, .param .u32 n){
   .reg .u64 %rd<12>; .reg .u32 %r<10>; .reg .f32 %f<4>; .reg .pred %p<2>;

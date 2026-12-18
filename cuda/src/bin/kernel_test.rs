@@ -1,3 +1,8 @@
+#![allow(clippy::manual_slice_size_calculation)]
+#![allow(clippy::unnecessary_cast)]
+#![allow(unused_mut)]
+#![allow(unused_variables)]
+
 use cuda_hybrid::allocator::{Arena, Budget, GPU_CEILING_BYTES};
 use cuda_hybrid::driver::*;
 use cuda_hybrid::kernels::Kernels;

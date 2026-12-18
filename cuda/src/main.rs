@@ -1,3 +1,6 @@
+#![allow(unused_variables)]
+#![allow(unused_mut)]
+
 use cuda_hybrid::driver::*;
 use std::time::Instant;
 

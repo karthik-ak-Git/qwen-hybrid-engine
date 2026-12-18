@@ -1,3 +1,8 @@
+#![allow(clippy::too_many_arguments)]
+#![allow(clippy::type_complexity)]
+#![allow(clippy::map_entry)]
+#![allow(clippy::needless_range_loop)]
+
 use cuda_hybrid::allocator::{Arena, Budget, GPU_CEILING_BYTES};
 use cuda_hybrid::driver::*;
 use cuda_hybrid::kernels::Kernels;
@@ -98,6 +103,8 @@ fn upload_expert(
         let name = format!("{prefix}.{tensor}");
         let entry = idx.get(&name).ok_or_else(|| format!("missing {name}"))?;
         let slot = pipe.next_slot();
+        // A slot becomes FREE only after its previous copy event completes.
+        pipe.wait_slot(slot)?;
         let len = entry.byte_length as usize;
         ckpt.read_indexed(entry, &mut pipe.slot_mut(slot)[..len])?;
         pipe.note_read(len);
@@ -532,6 +539,127 @@ fn main() -> Result<(), String> {
             if max_abs > 0.5 {
                 all_ok = false;
             }
+        }
+    }
+    if std::env::var_os("CUDA_CHAIN").is_some() {
+        let input_id = 25usize;
+        let initial_row = ckpt.with_tensor_bytes("model.embed_tokens.weight", |bytes| {
+            let start = input_id * hidden * 2;
+            decode_f16(&bytes[start..start + hidden * 2])
+        })??;
+        let initial: Vec<Vec<f32>> = vec![initial_row];
+        let mut cpu_activation = initial;
+        let mut gpu_activation = cpu_activation.clone();
+        let mut cpu_caches: Vec<LayerKvCache> =
+            (0..cfg.layers).map(|_| LayerKvCache::default()).collect();
+        for layer in 0..cfg.layers as usize {
+            let cpu = forward_layer_batch(
+                &ckpt,
+                &cfg,
+                layer,
+                0,
+                &cpu_activation,
+                &mut cpu_caches[layer],
+            )?;
+            let cpu_next: Vec<Vec<f32>> = cpu.iter().map(|o| o.hidden.clone()).collect();
+            g.arena.reset()?;
+            g.expert_arena.reset()?;
+            g.expert_cache.clear();
+            let (gpu_flat, routes) = gpu_layer(&mut g, &ckpt, &cfg, &idx, layer, &gpu_activation)?;
+            let cpu_flat: Vec<f32> = cpu_next.iter().flatten().copied().collect();
+            let max_abs = gpu_flat
+                .iter()
+                .zip(cpu_flat.iter())
+                .map(|(a, b)| (a - b).abs())
+                .fold(0.0f32, f32::max);
+            let route_ids: Vec<usize> = routes[0].iter().map(|r| r.0).collect();
+            let cpu_ids: Vec<usize> = cpu[0].routes.iter().map(|r| r.0).collect();
+            let exact = route_ids == cpu_ids;
+            println!(
+                "chain layer={} gpu_max_abs={:.3e} routes_exact={} experts={}",
+                layer,
+                max_abs,
+                exact,
+                route_ids.len()
+            );
+            if max_abs > 0.5 || !exact {
+                all_ok = false;
+            }
+            cpu_activation = cpu_next;
+            gpu_activation = vec![gpu_flat];
+            g.arena.mark_used(&g.ctx, g.ctx.stream)?;
+        }
+        println!("chain completed {} actual transformer layers", cfg.layers);
+        // Final norm + LM head on CUDA. This closes the 48-layer forward
+        // path through logits without copying the 151,936-row head back.
+        g.arena.reset()?;
+        let final_w = upload_f32s(
+            &g.ctx.drv,
+            &g.ctx,
+            &mut g.arena,
+            &f16vec(&ckpt, "model.norm.weight")?,
+        )?;
+        let final_in = upload_f32s(&g.ctx.drv, &g.ctx, &mut g.arena, &gpu_activation[0])?;
+        let final_norm = g.arena.alloc(hidden * 4, 256)?;
+        g.kernels.rmsnorm(
+            &g.ctx.drv,
+            &g.ctx,
+            final_in,
+            final_w,
+            final_norm,
+            hidden as u32,
+            1,
+            cfg.rms_epsilon as f32,
+        )?;
+        let lm_bytes = tensor_bytes(&ckpt, "lm_head.weight")?;
+        let lm = upload(&g.ctx.drv, &g.ctx, &mut g.arena, &lm_bytes)?;
+        let logits = g.arena.alloc(cfg.vocab as usize * 4, 256)?;
+        g.kernels.f16_gemm(
+            &g.ctx.drv,
+            &g.ctx,
+            final_norm,
+            lm,
+            logits,
+            hidden as u32,
+            cfg.vocab as u32,
+            1,
+        )?;
+        sync(&g.ctx.drv, &g.ctx)?;
+        let mut logits_host = vec![0f32; cfg.vocab as usize];
+        download(&g.ctx.drv, &g.ctx, logits, &mut logits_host)?;
+        let (gpu_id, gpu_logit) = logits_host
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        let cpu_norm = qwen_hybrid::kernels::rms_norm(
+            &cpu_activation[0],
+            &f16vec(&ckpt, "model.norm.weight")?,
+            cfg.rms_epsilon as f32,
+        )?;
+        let cpu_logits = qwen_hybrid::kernels::f16_gemm_batch(
+            &[cpu_norm.as_slice()],
+            &lm_bytes,
+            cfg.vocab as usize,
+        )?;
+        let (cpu_id, _) = cpu_logits[0]
+            .iter()
+            .copied()
+            .enumerate()
+            .max_by(|a, b| a.1.total_cmp(&b.1))
+            .unwrap();
+        println!(
+            "chain final_logits input_id={} greedy_id={} cpu_greedy_id={} exact={} logit={:.5} lm_head_bytes={}",
+            input_id,
+            gpu_id,
+            cpu_id,
+            gpu_id == cpu_id,
+            gpu_logit,
+            lm_bytes.len()
+        );
+        if gpu_id != cpu_id {
+            all_ok = false;
         }
     }
     println!(

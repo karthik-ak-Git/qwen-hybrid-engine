@@ -86,7 +86,8 @@ GPU layer times include expert SSD reads, PCIe transfers, kernel launches
 and final sync. They are **not faster than CPU** at these sizes — reference
 serial kernels plus per-token expert uploads dominate. No model-level
 throughput is claimed. Budget peak reported by the allocator:
-1,342,177,280 of 2,000,000,000 bytes (two 768 MiB + 512 MiB arenas);
+1,342,177,280 of 2,000,000,000 bytes (one 768 MiB arena + one 512 MiB
+arena; 805,306,368 + 536,870,912). There were not two 768 MiB arenas;
 driver/context overhead is additional and not counted.
 
 ## Phase 8 note — KV design

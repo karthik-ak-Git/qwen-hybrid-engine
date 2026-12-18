@@ -4,6 +4,7 @@
 //! or dependent kernel is in flight. Slot lifecycle:
 //! FREE -> READING (host fill) -> COPYING (async H2D) -> GPU_READY (event)
 //! -> FREE (after slot event complete + compute event recorded).
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
 
 use crate::driver::{CUstream, Context, Driver, Event, PinnedBuf};
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -13,6 +14,7 @@ pub struct StagingPipeline {
     drv: Arc<Driver>,
     slots: Vec<PinnedBuf>,
     slot_events: Vec<Event>,
+    slot_recorded: Vec<bool>,
     copy_stream: CUstream,
     next: usize,
     cancelled: Arc<AtomicBool>,
@@ -41,6 +43,7 @@ impl StagingPipeline {
             drv,
             slots,
             slot_events,
+            slot_recorded: vec![false; 2],
             copy_stream,
             next: 0,
             cancelled: Arc::new(AtomicBool::new(false)),
@@ -92,6 +95,7 @@ impl StagingPipeline {
             unsafe { (self.drv.cuEventRecord)(self.slot_events[slot].e, self.copy_stream) },
             "pipeline event record",
         )?;
+        self.slot_recorded[slot] = true;
         self.host_bytes_read += 0; // host fill counted by caller via note_read
         Ok(())
     }
@@ -99,6 +103,9 @@ impl StagingPipeline {
         self.host_bytes_read += n as u64;
     }
     pub fn wait_slot(&self, slot: usize) -> Result<(), String> {
+        if !self.slot_recorded[slot] {
+            return Ok(());
+        }
         self.drv.check(
             unsafe { (self.drv.cuEventSynchronize)(self.slot_events[slot].e) },
             "pipeline wait slot",

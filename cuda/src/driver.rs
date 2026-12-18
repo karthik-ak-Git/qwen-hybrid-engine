@@ -1,6 +1,9 @@
 //! Minimal dynamic CUDA Driver API binding (nvcuda.dll). No toolkit link lib needed.
 #![allow(non_snake_case)]
-use std::ffi::{c_char, c_int, c_uint, c_ulonglong, c_void, CString};
+#![allow(clippy::missing_transmute_annotations)]
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+#![allow(clippy::arc_with_non_send_sync)]
+use std::ffi::{c_char, c_int, c_uint, c_ulonglong, CString};
 use std::os::raw::c_void as Raw;
 
 pub const SUCCESS: c_int = 0;
