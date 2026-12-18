@@ -90,8 +90,7 @@ fn main() -> Result<(), String> {
     let module = Module::load(drv, &ctx, PTX)?;
     let fadd = module.function(drv, &ctx, "vadd")?;
     println!(
-        "vadd regs={} shared={}",
-        drv.func_attr(FUNC_ATTR_NUM_REGS, fadd),
+        "vadd shared_bytes={}",
         drv.func_attr(FUNC_ATTR_SHARED_SIZE_BYTES, fadd)
     );
 
