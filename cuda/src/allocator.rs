@@ -3,7 +3,7 @@
 //! never freed to the driver per-tensor; an arena is reset only by the caller
 //! once all streams/events using it have completed (stream-safe by contract).
 
-use crate::driver::{Context, DevBuf, Driver};
+use crate::driver::{CUstream, Context, DevBuf, Driver, Event};
 use std::sync::Arc;
 
 pub const GPU_CEILING_BYTES: u64 = 2_000_000_000;
@@ -47,6 +47,10 @@ pub struct Arena {
     cap: usize,
     used: usize,
     budget_acct: u64,
+    /// Event recorded on the last stream that used this arena. The arena
+    /// must not be reset/reused while this event is incomplete.
+    pending: Option<Event>,
+    drv: Arc<Driver>,
 }
 impl Arena {
     pub fn new(
@@ -62,6 +66,8 @@ impl Arena {
                 cap,
                 used: 0,
                 budget_acct: cap as u64,
+                pending: None,
+                drv: drv.clone(),
             }),
             Err(e) => {
                 budget.release(cap as u64);
@@ -98,9 +104,42 @@ impl Arena {
         self.used = end;
         Ok(self.base() + start as u64)
     }
-    /// Reset watermark. Caller must guarantee no in-flight GPU work uses the arena.
-    pub fn reset(&mut self) {
+    /// Record completion of GPU work using this arena on `stream`.
+    pub fn mark_used(&mut self, ctx: &Context, stream: CUstream) -> Result<(), String> {
+        let ev = Event::new(&self.drv, ctx)?;
+        self.drv.check(
+            unsafe { (self.drv.cuEventRecord)(ev.e, stream) },
+            "arena mark_used",
+        )?;
+        self.pending = Some(ev);
+        Ok(())
+    }
+    pub fn is_safe_to_reuse(&self) -> bool {
+        match &self.pending {
+            None => true,
+            Some(ev) => unsafe { (self.drv.cuEventQuery)(ev.e) == 0 },
+        }
+    }
+    /// Reset watermark only if no recorded GPU work is still in flight.
+    pub fn try_reset(&mut self) -> Result<(), String> {
+        if !self.is_safe_to_reuse() {
+            return Err("arena still in use by GPU work (event incomplete)".into());
+        }
+        self.pending = None;
         self.used = 0;
+        Ok(())
+    }
+    /// Synchronize on the pending event, then reset.
+    pub fn reset(&mut self) -> Result<(), String> {
+        if let Some(ev) = &self.pending {
+            self.drv.check(
+                unsafe { (self.drv.cuEventSynchronize)(ev.e) },
+                "arena reset sync",
+            )?;
+        }
+        self.pending = None;
+        self.used = 0;
+        Ok(())
     }
     pub fn into_budget(self, budget: &mut Budget) -> u64 {
         let n = self.budget_acct;
@@ -136,7 +175,7 @@ mod tests {
         assert_eq!(p2 % 256, 0);
         assert!(p2 > p1);
         assert!(a.alloc(8192, 16).is_err());
-        a.reset();
+        a.try_reset().unwrap();
         assert_eq!(a.used(), 0);
         assert!(Budget::new(10).reserve(11).is_err());
     }

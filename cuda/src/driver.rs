@@ -47,6 +47,8 @@ pub struct Driver {
     pub cuEventCreate: unsafe extern "C" fn(*mut CUevent, c_uint) -> CUresult,
     pub cuEventDestroy: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cuEventRecord: unsafe extern "C" fn(CUevent, CUstream) -> CUresult,
+    pub cuEventQuery: unsafe extern "C" fn(CUevent) -> CUresult,
+    pub cuStreamWaitEvent: unsafe extern "C" fn(CUstream, CUevent, c_uint) -> CUresult,
     pub cuEventSynchronize: unsafe extern "C" fn(CUevent) -> CUresult,
     pub cuEventElapsedTime: unsafe extern "C" fn(*mut f32, CUevent, CUevent) -> CUresult,
     pub cuModuleLoadDataEx: unsafe extern "C" fn(
@@ -156,6 +158,8 @@ impl Driver {
                 cuEventCreate: sym!(lib, "cuEventCreate"),
                 cuEventDestroy: sym!(lib, "cuEventDestroy"),
                 cuEventRecord: sym!(lib, "cuEventRecord"),
+                cuEventQuery: sym!(lib, "cuEventQuery"),
+                cuStreamWaitEvent: sym!(lib, "cuStreamWaitEvent"),
                 cuEventSynchronize: sym!(lib, "cuEventSynchronize"),
                 cuEventElapsedTime: sym!(lib, "cuEventElapsedTime"),
                 cuModuleLoadDataEx: sym!(lib, "cuModuleLoadDataEx"),
@@ -384,18 +388,20 @@ impl Module {
         ctx.ensure_current();
         let mut m: CUmodule = std::ptr::null_mut();
         let cptx = CString::new(ptx).map_err(|_| "PTX contains NUL".to_string())?;
-        // JIT log options verified empirically: 3=log size, 4=log buffer,
-        // 6=error-log size, 5=error-log buffer.
+        // Official CUjit_option identifiers: INFO_LOG_BUFFER=3,
+        // INFO_LOG_BUFFER_SIZE_BYTES=4, ERROR_LOG_BUFFER=5,
+        // ERROR_LOG_BUFFER_SIZE_BYTES=6. Each value slot points to the
+        // variable named by its option (buffer pointer / size variable).
         let mut log = vec![0u8; 8192];
         let mut elog = vec![0u8; 8192];
         let mut sz1 = log.len();
         let mut sz2 = elog.len();
-        let mut opts: [c_int; 4] = [3, 4, 6, 5];
+        let mut opts: [c_int; 4] = [3, 4, 5, 6];
         let mut vals: [*mut Raw; 4] = [
-            &mut sz1 as *mut usize as *mut Raw,
             log.as_mut_ptr() as *mut Raw,
-            &mut sz2 as *mut usize as *mut Raw,
+            &mut sz1 as *mut usize as *mut Raw,
             elog.as_mut_ptr() as *mut Raw,
+            &mut sz2 as *mut usize as *mut Raw,
         ];
         let r = unsafe {
             (drv.cuModuleLoadDataEx)(
@@ -407,7 +413,8 @@ impl Module {
             )
         };
         if r != SUCCESS {
-            let msg = String::from_utf8_lossy(&elog).trim().to_string();
+            let end = elog.iter().position(|&b| b == 0).unwrap_or(elog.len());
+            let msg = String::from_utf8_lossy(&elog[..end]).trim().to_string();
             if !msg.is_empty() {
                 return Err(format!(
                     "cuModuleLoadDataEx {}: {}",

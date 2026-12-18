@@ -5,6 +5,9 @@ name = "cuda-hybrid"
 version = "0.1.0"
 edition = "2021"
 
+[dependencies]
+qwen-hybrid = { path = "../qwen_hybrid" }
+
 [[bin]]
 name = "cuda-probe"
 path = "src/main.rs"
